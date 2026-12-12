@@ -42,13 +42,19 @@ def test_parse_and_compile_structured_conditions_with_parentheses():
         CnkiCondition(field="摘要", value="品牌信任", logic="或者"),
         CnkiCondition(field="关键词", value="广告", logic="并且"),
     ])
-    assert expr == "(TI % 生成式AI OR AB % 品牌信任) AND KY % 广告"
+    assert expr == "(TI % '生成式AI' OR AB % '品牌信任') AND KY % '广告'"
+
+    journal_expr = compile_conditions_to_expression([
+        CnkiCondition(field="篇名", value="人工智能"),
+        CnkiCondition(field="文献来源", value="管理世界", logic="并且"),
+    ])
+    assert journal_expr == "TI % '人工智能' AND LY % '管理世界'"
 
     not_expr = compile_conditions_to_expression([
         CnkiCondition(field="篇名", value="大数据"),
         CnkiCondition(field="篇名", value="大数据集", logic="不含"),
     ])
-    assert not_expr == "(TI % 大数据 NOT TI % 大数据集)"
+    assert not_expr == "(TI % '大数据' NOT TI % '大数据集')"
 
 
 def test_condition_validation_limits_and_theme_match_rules():
@@ -71,7 +77,7 @@ def test_condition_validation_limits_and_theme_match_rules():
 
 def test_build_cnki_expression_preserves_same_field_boolean_operators():
     expr = cnki_search.build_cnki_expression(keyword="生成式AI + AIGC", field="主题")
-    assert expr == "SU %= (生成式AI + AIGC)"
+    assert expr == "SU %= ('生成式AI' + 'AIGC')"
     assert "SU='+'" not in expr
 
     plain = cnki_search.build_cnki_expression(keyword="新质生产力 高质量发展", field="主题")
@@ -100,8 +106,15 @@ def test_cross_language_readback_and_total_hits_helpers():
     drv = FakeHelperDriver(checked=True)
     assert cnki_search._set_cross_language(drv, False) is False
     assert cnki_search._verify_professional_expression(drv, "SU   %=  知识管理")["verified"] is True
+    assert cnki_search._verify_professional_expression(drv, "SU %= '知识管理'")["verified"] is True
     assert cnki_search._verify_professional_expression(drv, "SU %= 信息茧房")["verified"] is False
     assert cnki_search._read_total_hits(drv) == 1280
+
+    # JN <-> LY 期刊代码等价与引号/空格语义规整不得误报失配
+    drv_ly = FakeHelperDriver(readback="LY % '管理世界' AND (TI % '人工智能' OR AB % '数字化')")
+    assert cnki_search._verify_professional_expression(
+        drv_ly, "JN % 管理世界 and (TI % 人工智能 or AB % 数字化)"
+    )["verified"] is True
 
 
 def test_ensure_local_proxy_bypass_preserves_existing_hosts(monkeypatch):
@@ -165,6 +178,15 @@ def test_cmd_search_rejects_cnki_only_flags_on_api_source_and_echoes_retrieval(m
     err = json.loads(buf.getvalue())
     assert err["status"] == "error"
     assert err["code"] == "CNKI_OPTION_SOURCE_MISMATCH"
+
+    # --source all 同样必须拒绝知网专属参数，防止遗漏位置词导致 API 分支报 NO_KEYWORDS
+    all_args = dict(base_args, source="all", query="")
+    buf_all = io.StringIO()
+    with redirect_stdout(buf_all):
+        literature.cmd_search(argparse.Namespace(**all_args))
+    err_all = json.loads(buf_all.getvalue())
+    assert err_all["status"] == "error"
+    assert err_all["code"] == "CNKI_OPTION_SOURCE_MISMATCH"
 
     def fake_search_cnki(**kwargs):
         if kwargs.get("meta") is not None:

@@ -625,6 +625,7 @@ def _ensure_local_proxy_bypass() -> None:
     HTTP_PROXY/HTTPS_PROXY（托管沙盒或企业代理常见），回环请求会被误发给代理导致失败。
     将回环地址补入 NO_PROXY，浏览器自身的外部请求不受影响。
     """
+    os.environ.setdefault("SE_TIMEOUT", "25")
     current = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
     hosts = [item.strip() for item in current.split(",") if item.strip()]
     missing = [host for host in _LOCAL_NO_PROXY_HOSTS if host not in hosts]
@@ -635,26 +636,70 @@ def _ensure_local_proxy_bypass() -> None:
     os.environ["no_proxy"] = merged
 
 
+def _get_remote_browser_major_version(port: int) -> Optional[int]:
+    """从本地远程调试端口 /json/version 读取正在运行的浏览器主版本号（如 Chrome/159.x -> 159）。"""
+    import urllib.request
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/json/version")
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            info = json.loads(resp.read().decode("utf-8", errors="ignore"))
+        m = re.search(r"/(\d+)\.", str(info.get("Browser") or ""))
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def _extract_driver_major_version(driver_path: str) -> Optional[int]:
+    """从驱动缓存路径或 --version 输出解析驱动主版本号。"""
+    m = re.search(r"[/\\](\d+)\.\d+\.\d+", driver_path or "")
+    if m:
+        return int(m.group(1))
+    try:
+        import subprocess
+        r = subprocess.run([driver_path, "--version"], capture_output=True, text=True, timeout=3)
+        m2 = re.search(r"\b(\d+)\.\d+\.\d+", (r.stdout or "") + " " + (r.stderr or ""))
+        return int(m2.group(1)) if m2 else None
+    except Exception:
+        return None
+
+
 def _connect_remote_browser(browser: str, port: int = _DEFAULT_DEBUG_PORT) -> "webdriver.Remote":
-    """通过远程调试端口连接到已运行的浏览器（优先由 Selenium Manager 精确匹配驱动版本，离线时回退最高版本本地驱动）。"""
+    """通过远程调试端口连接到已运行的浏览器（主版本匹配时直连本地缓存驱动免 selenium-manager 联网卡顿，否则由 Selenium Manager 自动匹配）。"""
     _ensure_local_proxy_bypass()
     OptionsClass = webdriver.EdgeOptions if browser == "edge" else webdriver.ChromeOptions
     DriverClass = webdriver.Edge if browser == "edge" else webdriver.Chrome
+    if browser == "edge":
+        from selenium.webdriver.edge.service import Service
+    else:
+        from selenium.webdriver.chrome.service import Service
 
     options = OptionsClass()
     options.add_experimental_option("debuggerAddress", f"127.0.0.1:{port}")
 
+    local_driver = _find_local_driver(browser)
+    remote_major = _get_remote_browser_major_version(port)
+    driver_major = _extract_driver_major_version(local_driver) if local_driver else None
+
     driver = None
+    # 主版本已匹配（或用户显式指定了 SCHOLAR_DRIVER_PATH）时优先直连本地驱动，跳过 selenium-manager 外部网络探测
+    prefer_local = bool(local_driver) and (
+        bool(os.environ.get("SCHOLAR_DRIVER_PATH"))
+        or (remote_major is not None and driver_major == remote_major)
+    )
+    if prefer_local:
+        try:
+            service = Service(executable_path=local_driver)
+            driver = DriverClass(service=service, options=options)
+            _log(f"[cnki] 已通过本地匹配驱动 (v{driver_major or '?'}) 连接端口 {port} 上的 {browser}")
+            return driver
+        except Exception as local_err:
+            _log(f"[cnki] 本地驱动直连失败，回退 Selenium Manager: {local_err}")
+
     try:
         driver = DriverClass(options=options)
     except Exception as first_err:
-        local_driver = _find_local_driver(browser)
-        if not local_driver:
+        if not local_driver or prefer_local:
             raise first_err
-        if browser == "edge":
-            from selenium.webdriver.edge.service import Service
-        else:
-            from selenium.webdriver.chrome.service import Service
         service = Service(executable_path=local_driver)
         driver = DriverClass(service=service, options=options)
 

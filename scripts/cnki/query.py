@@ -301,7 +301,7 @@ _PRO_FIELD_CODES = {
     "主题": "SU", "篇关摘": "TKA", "关键词": "KY", "篇名": "TI", "全文": "FT",
     "作者": "AU", "第一作者": "FI", "通讯作者": "RP", "作者单位": "AF",
     "基金": "FU", "摘要": "AB", "小标题": "CO", "参考文献": "RF",
-    "分类号": "CLC", "文献来源": "JN", "DOI": "DOI",
+    "分类号": "CLC", "文献来源": "LY", "DOI": "DOI",
 }
 
 
@@ -312,16 +312,51 @@ def _pro_match_operator(field_name: str, match: Optional[str]) -> str:
     return "=" if match == "精确" else "%"
 
 
+def _quote_same_field_expr(expr: str) -> str:
+    """为同字段布尔式中的未加引号词项补上 KNS8S 专业检索所需的英文单引号，并保证整体括号包裹。"""
+    tokens = re.findall(r"'[^']*'|\"[^\"]*\"|[()]|\s+[+*]\s+|\s+-\s+|[^'\"()\s]+", expr)
+    out: List[str] = []
+    for tok in tokens:
+        if tok in ("(", ")"):
+            out.append(tok)
+        elif re.fullmatch(r"\s+[+*-]\s+", tok):
+            out.append(f" {tok.strip()} ")
+        elif len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+            inner = tok[1:-1].replace("'", "")
+            out.append(f"'{inner}'")
+        else:
+            out.append(f"'{tok}'")
+    body = "".join(out).strip()
+    # 检查最外层是否已被完整的一对括号包裹
+    if body.startswith("(") and body.endswith(")"):
+        depth = 0
+        wraps_all = True
+        for i, ch in enumerate(body):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(body) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            return body
+    return f"({body})"
+
+
 def _pro_value(value: str) -> str:
-    """按手册 1.2.5 处理检索值：复合运算用括号，含空格的词组用单引号。"""
+    """按 KNS8S 专业检索实测语法封装检索值：词项统一单引号包裹，同字段复合式逐项加引号并加括号。"""
     text = (value or "").strip()
     if not text:
         raise CnkiQueryError(ERR_INVALID_EXPRESSION, "检索词不能为空")
     if has_same_field_operators(text):
-        return text
-    if any(ch.isspace() for ch in text):
-        return "'" + text.replace("'", "") + "'"
-    return text
+        return _quote_same_field_expr(text)
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        text = text[1:-1].strip()
+    cleaned = text.replace("'", "")
+    if not cleaned:
+        raise CnkiQueryError(ERR_INVALID_EXPRESSION, "检索词不能为空")
+    return f"'{cleaned}'"
 
 
 def compile_conditions_to_expression(conditions: Sequence[CnkiCondition]) -> str:

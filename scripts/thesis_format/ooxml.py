@@ -36,16 +36,35 @@ def add_page_number(paragraph, prefix: str = "第 ", suffix: str = " 页") -> No
             run._r.append(fld)
         else:
             node = OxmlElement("w:instrText" if text == " PAGE " else "w:t")
+            if text == " PAGE ":
+                node.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
             node.text = text
             run._r.append(node)
     paragraph.add_run(suffix)
 
 
+def _has_cover_section_hint(doc) -> bool:
+    """多节论文若首节含典型封面字段（学校代码/学号/指导教师/学位论文），默认跳过封面节页眉页码。"""
+    if len(doc.sections) <= 1:
+        return False
+    head_text = "\n".join((p.text or "").strip() for p in doc.paragraphs[:15] if (p.text or "").strip())
+    cover_markers = ("学校代码", "分类号", "密级", "学号", "指导教师", "答辩日期", "学位论文", "申请学位")
+    return sum(1 for m in cover_markers if m in head_text) >= 2
+
+
 def apply_headers_footers(doc, spec: Dict) -> Dict[str, int]:
     from docx.enum.text import WD_ALIGN_PARAGRAPH
 
-    counts = {"headers": 0, "footers": 0, "separator_lines": 0}
-    for section in doc.sections:
+    counts = {"headers": 0, "footers": 0, "separator_lines": 0, "skipped_cover_sections": 0}
+    skip_first_section = bool(spec.get("skip_cover_header_footer", True)) and _has_cover_section_hint(doc)
+
+    for idx, section in enumerate(doc.sections):
+        if skip_first_section and idx == 0:
+            counts["skipped_cover_sections"] += 1
+            continue
+        if skip_first_section and idx == 1:
+            section.header.is_linked_to_previous = False
+            section.footer.is_linked_to_previous = False
         if spec.get("header_text"):
             paragraph = _first_paragraph(section.header)
             _replace_paragraph_text(paragraph, str(spec["header_text"]))
@@ -95,6 +114,20 @@ def _clear_paragraph_content(paragraph) -> None:
             paragraph._p.remove(child)
 
 
+def _is_content_note(note_el, qn) -> bool:
+    note_type = note_el.get(qn("w:type")) or ""
+    if note_type in ("separator", "continuationSeparator", "continuationNotice"):
+        return False
+    raw_id = note_el.get(qn("w:id"))
+    if raw_id is not None:
+        try:
+            if int(raw_id) <= 0:
+                return False
+        except ValueError:
+            pass
+    return True
+
+
 def _format_note_part(doc, rel_type, rule: Dict) -> int:
     from docx.oxml.ns import qn
 
@@ -104,11 +137,18 @@ def _format_note_part(doc, rel_type, rule: Dict) -> int:
         return 0
     root = _part_root(part)
     count = 0
-    for paragraph in root.findall(".//" + qn("w:p")):
-        _set_paragraph_spacing(paragraph, rule)
-    for run in root.findall(".//" + qn("w:r")):
-        _set_run_rule(run, rule)
-        count += 1
+    note_tags = {qn("w:footnote"), qn("w:endnote")}
+    ref_tags = {qn("w:footnoteRef"), qn("w:endnoteRef")}
+    for note_el in list(root):
+        if note_el.tag not in note_tags or not _is_content_note(note_el, qn):
+            continue
+        for paragraph in note_el.findall(".//" + qn("w:p")):
+            _set_paragraph_spacing(paragraph, rule)
+        for run in note_el.findall(".//" + qn("w:r")):
+            if any(child.tag in ref_tags for child in run):
+                continue
+            _set_run_rule(run, rule)
+            count += 1
     _write_part_root(part, root)
     return count
 
@@ -156,15 +196,21 @@ def _set_run_rule(run, rule: Dict) -> None:
         rpr = OxmlElement("w:rPr")
         run.insert(0, rpr)
     if rule.get("font_name"):
+        font_name = str(rule["font_name"])
+        is_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in font_name)
+        latin_font = str(rule.get("latin_font_name") or ("Times New Roman" if is_cjk else font_name))
         rfonts = rpr.find(qn("w:rFonts"))
         if rfonts is None:
             rfonts = OxmlElement("w:rFonts")
             rpr.append(rfonts)
-        for attr in ("w:eastAsia", "w:ascii", "w:hAnsi"):
-            rfonts.set(qn(attr), rule["font_name"])
+        rfonts.set(qn("w:eastAsia"), font_name)
+        rfonts.set(qn("w:ascii"), latin_font)
+        rfonts.set(qn("w:hAnsi"), latin_font)
     if rule.get("font_size_pt") is not None:
-        size = rpr.find(qn("w:sz"))
-        if size is None:
-            size = OxmlElement("w:sz")
-            rpr.append(size)
-        size.set(qn("w:val"), str(int(float(rule["font_size_pt"]) * 2)))
+        half_pt = str(int(round(float(rule["font_size_pt"]) * 2)))
+        for tag in ("w:sz", "w:szCs"):
+            size = rpr.find(qn(tag))
+            if size is None:
+                size = OxmlElement(tag)
+                rpr.append(size)
+            size.set(qn("w:val"), half_pt)

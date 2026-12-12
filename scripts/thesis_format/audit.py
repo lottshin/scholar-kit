@@ -149,7 +149,25 @@ def cmd_format_docx(args, *, output_fn: Callable[[Any], None]) -> None:
 
 def extract_document_spec(doc) -> Dict[str, Any]:
     section = doc.sections[0]
-    return {
+    body_rule = _style_rule(doc, "Normal")
+    role_pairs = classify_paragraph_roles(doc.paragraphs)
+
+    # 若学生论文采用段内直接格式而非修改 Normal 样式，回退采样真实正文段落格式
+    direct_body = _sample_role_rule(role_pairs, "body")
+    for k, v in direct_body.items():
+        if body_rule.get(k) is None and v is not None:
+            body_rule[k] = v
+
+    headings: Dict[str, Dict[str, Any]] = {}
+    for style_name, key in (("Heading 1", "level1"), ("Heading 2", "level2"), ("Heading 3", "level3")):
+        rule = _style_rule(doc, style_name)
+        sampled = _sample_role_rule(role_pairs, key)
+        for k, v in sampled.items():
+            if rule.get(k) is None and v is not None:
+                rule[k] = v
+        headings[key] = rule
+
+    extracted: Dict[str, Any] = {
         "paper_size": _paper_size_name(section.page_width, section.page_height),
         "margins_cm": {
             "top": _cm(section.top_margin),
@@ -157,13 +175,65 @@ def extract_document_spec(doc) -> Dict[str, Any]:
             "left": _cm(section.left_margin),
             "right": _cm(section.right_margin),
         },
-        "body": _style_rule(doc, "Normal"),
-        "headings": {
-            "level1": _style_rule(doc, "Heading 1"),
-            "level2": _style_rule(doc, "Heading 2"),
-            "level3": _style_rule(doc, "Heading 3"),
-        },
+        "body": body_rule,
+        "headings": headings,
     }
+
+    for role_key in ("abstract", "keywords", "references"):
+        sampled = _sample_role_rule(role_pairs, role_key)
+        if sampled:
+            extracted[role_key] = sampled
+    captions: Dict[str, Dict[str, Any]] = {}
+    fig_cap = _sample_role_rule(role_pairs, "figure_caption")
+    tab_cap = _sample_role_rule(role_pairs, "table_caption")
+    if fig_cap:
+        captions["figure"] = fig_cap
+    if tab_cap:
+        captions["table"] = tab_cap
+    if captions:
+        extracted["captions"] = captions
+
+    # 从模板中提取非空页眉文本
+    for sec in doc.sections:
+        hdr_txt = " ".join((p.text or "").strip() for p in sec.header.paragraphs if (p.text or "").strip()).strip()
+        if hdr_txt:
+            extracted["header_text"] = hdr_txt
+            break
+    return extracted
+
+
+def _sample_role_rule(role_pairs, target_role: str) -> Dict[str, Any]:
+    """从命中指定角色的真实段落与 run 中提取直接格式，供无规范样式的稿件审计或学校模板提取使用。"""
+    for p, role in role_pairs:
+        if role != target_role or not (p.text or "").strip():
+            continue
+        rule: Dict[str, Any] = {}
+        pf = p.paragraph_format
+        if pf.line_spacing is not None:
+            rule["line_spacing"] = pf.line_spacing
+        if pf.first_line_indent is not None:
+            chars = _indent_chars(pf.first_line_indent)
+            if chars is not None:
+                if chars < 0 and pf.left_indent is not None:
+                    rule["hanging_indent_chars"] = round(abs(chars), 1)
+                else:
+                    rule["first_line_indent_chars"] = chars
+        for r in p.runs:
+            if not (r.text or "").strip():
+                continue
+            fn = _font_name(r.font)
+            if fn and "font_name" not in rule:
+                rule["font_name"] = fn
+            sz = _pt(r.font.size)
+            if sz is not None and "font_size_pt" not in rule:
+                rule["font_size_pt"] = sz
+            if r.font.bold is not None and "bold" not in rule:
+                rule["bold"] = bool(r.font.bold)
+            if "font_name" in rule and "font_size_pt" in rule:
+                break
+        if rule:
+            return rule
+    return {}
 
 
 def render_markdown_report(
@@ -236,7 +306,8 @@ def _drop_none_values(data: Any) -> Any:
 
 
 def _apply_spec(doc, spec: Dict[str, Any]) -> Dict[str, Any]:
-    _apply_section(doc.sections[0], spec)
+    for section in doc.sections:
+        _apply_section(section, spec)
     header_footer = apply_headers_footers(doc, spec)
     _apply_style(doc, "Normal", spec.get("body", {}))
     for style_name, rule in [("Heading 1", "level1"), ("Heading 2", "level2"), ("Heading 3", "level3")]:
@@ -305,7 +376,7 @@ def _apply_paragraph(paragraph, rule: Dict[str, Any]) -> None:
 
 
 def _rule_for_role(role: str, spec: Dict[str, Any]) -> Dict[str, Any]:
-    if role in {"level1", "references_heading"}:
+    if role in {"level1", "references_heading", "backmatter_heading"}:
         return spec.get("headings", {}).get("level1", {})
     if role == "level2":
         return spec.get("headings", {}).get("level2", {})
@@ -325,9 +396,15 @@ def _apply_font(font, element, rule: Dict[str, Any]) -> None:
     from docx.shared import Pt
 
     if rule.get("font_name"):
-        font.name = rule["font_name"]
+        font_name = str(rule["font_name"])
+        is_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in font_name)
+        latin_font = str(rule.get("latin_font_name") or ("Times New Roman" if is_cjk else font_name))
+        font.name = latin_font
         rpr = element.get_or_add_rPr()
-        rpr.get_or_add_rFonts().set(qn("w:eastAsia"), rule["font_name"])
+        rfonts = rpr.get_or_add_rFonts()
+        rfonts.set(qn("w:eastAsia"), font_name)
+        rfonts.set(qn("w:ascii"), latin_font)
+        rfonts.set(qn("w:hAnsi"), latin_font)
     if rule.get("font_size_pt") is not None:
         font.size = Pt(float(rule["font_size_pt"]))
     if rule.get("bold") is not None:
@@ -351,13 +428,25 @@ def _style_rule(doc, style_name: str) -> Dict[str, Any]:
 def _font_name(font) -> Optional[str]:
     from docx.oxml.ns import qn
 
+    try:
+        rpr = getattr(font._element, "rPr", None)
+        rfonts = getattr(rpr, "rFonts", None) if rpr is not None else getattr(font._element, "rFonts", None)
+        if rfonts is not None:
+            ea = rfonts.get(qn("w:eastAsia"))
+            if ea:
+                return ea
+    except AttributeError:
+        pass
     if font.name:
         return font.name
     try:
-        rfonts = font._element.rFonts
-        return rfonts.get(qn("w:eastAsia")) or rfonts.get(qn("w:ascii")) if rfonts is not None else None
+        rpr = getattr(font._element, "rPr", None)
+        rfonts = getattr(rpr, "rFonts", None) if rpr is not None else getattr(font._element, "rFonts", None)
+        if rfonts is not None:
+            return rfonts.get(qn("w:ascii"))
     except AttributeError:
-        return None
+        pass
+    return None
 
 
 def _manual_confirmation_items() -> List[Dict[str, Any]]:

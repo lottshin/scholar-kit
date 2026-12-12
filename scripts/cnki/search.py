@@ -31,6 +31,7 @@ from .driver import (
 from .query import (
     CnkiCondition,
     CnkiQueryError,
+    _pro_value,
     build_legacy_conditions,
     canonical_match,
     compile_conditions_to_expression,
@@ -206,8 +207,7 @@ def build_cnki_expression(
         if has_same_field_operators(raw_kw):
             validate_value_syntax(raw_kw)
             op = "%=" if code == "SU" else ("%" if (code in ("AF", "FU") or fuzzy) else "=")
-            expr_body = raw_kw if (raw_kw.startswith("(") and raw_kw.endswith(")")) else f"({raw_kw})"
-            clauses.append(f"{code} {op} {expr_body}")
+            clauses.append(f"{code} {op} {_pro_value(raw_kw)}")
         else:
             val, _ = _clean_cnki_value(keyword)
             if val:
@@ -766,7 +766,25 @@ def _set_cross_language(driver, enabled: bool) -> Optional[bool]:
 
 
 def _normalize_expr_for_compare(expr: str) -> str:
-    return re.sub(r"\s+", " ", (expr or "").strip())
+    """对知网专业检索式做语义等价规整，避免知网页面自动补引号/调空格或 JN↔LY 规范化导致假阳性误报。"""
+    s = (expr or "").replace("\u3000", " ").strip()
+    if not s:
+        return ""
+    # 剥离不含空格或布尔符的简单词项外层引号（如 '知识管理' -> 知识管理）
+    s = re.sub(r"['\"]([^'\"\s()*+\-%=]+)['\"]", r"\1", s)
+    # 统一运算符与括号周边空格（先处理 %= 防止被拆分）
+    s = re.sub(r"\s*(%=|=|%)\s*", r" \1 ", s)
+    s = re.sub(r"\s*\(\s*", "(", s)
+    s = re.sub(r"\s*\)\s*", ")", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    # 统一逻辑词与字段代码大写，并将期刊代码 JN 统一归一为 LY
+    s = re.sub(
+        r"\b(and|or|not|su|tka|ti|ky|ab|ft|au|fi|rp|af|ly|jn|fu|co|rf|clc|doi)\b",
+        lambda m: "LY" if m.group(1).upper() == "JN" else m.group(1).upper(),
+        s,
+        flags=re.I,
+    )
+    return s
 
 
 def _verify_professional_expression(driver, expected: str) -> Dict[str, Any]:
@@ -790,7 +808,7 @@ def _verify_professional_expression(driver, expected: str) -> Dict[str, Any]:
 def _read_total_hits(driver) -> Optional[int]:
     """从结果页分页统计栏读取总命中篇数；无法解析时返回 None。"""
     hits_js = r"""
-    var el = document.querySelector('.pagerTitleCell, .countPageMark, span.pagerTitleCell, em');
+    var el = document.querySelector('.pagerTitleCell, .countPageMark, span.pagerTitleCell, .pagerTitleCell em');
     if (el && (el.textContent || '').match(/\d/)) {
         var parentTxt = (el.parentElement ? el.parentElement.textContent : el.textContent) || '';
         if (parentTxt.indexOf('条结果') >= 0 || parentTxt.indexOf('找到') >= 0) {

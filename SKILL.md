@@ -13,7 +13,7 @@ description: >-
 license: MIT
 compatibility: Python >=3.9 on macOS, Windows, or Linux; Chrome/Edge required only for CNKI automation.
 metadata:
-  version: "1.25.1"
+  version: "1.26.0"
 ---
 
 # Scholar Kit

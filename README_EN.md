@@ -197,7 +197,7 @@ Runtime state is cleanly split so credentials stay shared while project librarie
 - **Global (`~/.scholar-kit/`, overridable via `SCHOLAR_HOME`)**: caches, browser login profile, optional `.venv`, global `config.json`.
 - **Workspace (`./.scholar-kit/`, auto-`.gitignore`d)**: per-project session libraries (`projects/<name>/session.json`) and workspace `config.json`.
 
-Verified by a **104-test pytest suite** on GitHub Actions (`Ubuntu / macOS / Windows`, Python `3.9–3.12`) plus a weekly upstream API contract sentinel.
+Verified by a **114-test pytest suite** on GitHub Actions (`Ubuntu / macOS / Windows`, Python `3.9–3.12`) plus a weekly upstream API contract sentinel.
 
 ## Disclaimer & License
 

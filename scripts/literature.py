@@ -1,5 +1,5 @@
 """
-literature.py - Scholar Kit 统一 CLI 入口 (v1.25.1)
+literature.py - Scholar Kit 统一 CLI 入口 (v1.26.0)
 
 模块职责分层:
   - literature.py     : CLI 参数解析、搜索/下载/引文/核验/导出路由编排
@@ -15,7 +15,7 @@ literature.py - Scholar Kit 统一 CLI 入口 (v1.25.1)
 
 from __future__ import annotations
 
-__version__ = "1.25.1"
+__version__ = "1.26.0"
 
 import argparse
 import hashlib
@@ -280,7 +280,7 @@ def cmd_search(args) -> None:
     cross_lang_bool: Optional[bool] = (
         True if cross_lang_raw == "on" else (False if cross_lang_raw == "off" else None)
     )
-    if source not in ("cnki", "all") and any([cond_args, pro_arg, match_arg, cross_lang_raw]):
+    if source != "cnki" and any([cond_args, pro_arg, match_arg, cross_lang_raw]):
         _output({
             "status": "error",
             "code": "CNKI_OPTION_SOURCE_MISMATCH",
@@ -549,10 +549,18 @@ def cmd_search(args) -> None:
         _save_session(deduped, append=getattr(args, "append", False), project=_session_project(args))
 
         if len(deduped) == 0:
+            display_query = (
+                args.query
+                or getattr(args, "professional", None)
+                or getattr(args, "expr", None)
+                or (cnki_meta.get("retrieval") or {}).get("expression")
+                or "; ".join(cond_args or [])
+                or ""
+            )
             no_results_error: Dict[str, Any] = {
                 "status": "warning",
                 "code": "NO_RESULTS",
-                "message": f"未找到匹配 '{args.query or getattr(args, 'professional', '') or getattr(args, 'expr', '')}' 的结果",
+                "message": f"未找到匹配 '{display_query}' 的结果",
                 "count": 0,
                 "results": [],
             }

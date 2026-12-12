@@ -246,6 +246,7 @@ scholar-kit/
 │   ├── style-audit.md        ← 学术表达审计规则与去 AI 腔清单
 │   ├── core-journals.md      ← 学科与核心期刊体系映射规则
 │   ├── api-search-best-practices.md
+│   ├── search/               ← 知网高级检索构造与专业检索表达式官方语法速查
 │   ├── environment.md        ← 沙盒授权、浏览器热复用与网络排查
 │   └── error-codes.md
 ├── scripts/                  ← 确定性工具层（Python >= 3.9）
@@ -264,8 +265,8 @@ scholar-kit/
 │   ├── doctor.py             ← 环境自检、PEP 668 引导与缓存清理
 │   ├── workflows.py          ← 标准化流水线模板
 │   ├── smoke_upstream.py     ← 外部学术 API 每周线上契约巡检探针
-│   └── cnki/                 ← 知网自动化模块（双引擎检索/静默后台复用/内联摘要导出/防风控下载）
-└── tests/                    ← pytest 自动化回归测试套件（104 项用例）
+│   └── cnki/                 ← 知网自动化模块（双引擎检索/结构化条件/静默后台复用/内联摘要导出/防风控下载）
+└── tests/                    ← pytest 自动化回归测试套件（114 项用例）
 ```
 
 </details>
