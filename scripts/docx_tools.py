@@ -774,12 +774,45 @@ def _write_docx_from_markdown(
         from docx.enum.text import WD_ALIGN_PARAGRAPH
         from docx.oxml import OxmlElement
         from docx.oxml.ns import qn
-        from docx.shared import Cm, Pt
+        from docx.shared import Cm, Pt, RGBColor
     except ImportError:
         return {"status": "error", "code": "MISSING_DEPENDENCY", "message": "缺少 python-docx 依赖"}
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     doc = Document()
+
+    _THEME_FONT_ATTRS = ("asciiTheme", "eastAsiaTheme", "hAnsiTheme", "cstheme")
+
+    def _configure_rpr_fonts(rpr, font_cn: str, font_latin: str = "Times New Roman") -> None:
+        """清除 OOXML 主题字体覆写，显式锁定中文字体与 zh-CN 东亚语区，防止 macOS/WPS 回退至非中文默认字体。"""
+        rfonts = rpr.find(qn("w:rFonts"))
+        if rfonts is None:
+            rfonts = OxmlElement("w:rFonts")
+            rpr.insert(0, rfonts)
+        for attr in _THEME_FONT_ATTRS:
+            qattr = qn(f"w:{attr}")
+            if qattr in rfonts.attrib:
+                del rfonts.attrib[qattr]
+        rfonts.set(qn("w:ascii"), font_latin)
+        rfonts.set(qn("w:hAnsi"), font_latin)
+        rfonts.set(qn("w:cs"), font_latin)
+        rfonts.set(qn("w:eastAsia"), font_cn)
+
+        lang = rpr.find(qn("w:lang"))
+        if lang is None:
+            lang = OxmlElement("w:lang")
+            rpr.append(lang)
+        lang.set(qn("w:val"), "en-US")
+        lang.set(qn("w:eastAsia"), "zh-CN")
+
+    # 清除 python-docx 默认英文模板在 docDefaults 中的 eastAsia="en-US" 与 minorEastAsia 覆写
+    doc_defaults = doc.styles.element.find(qn("w:docDefaults"))
+    if doc_defaults is not None:
+        rpr_def = doc_defaults.find(qn("w:rPrDefault"))
+        if rpr_def is not None:
+            def_rpr = rpr_def.find(qn("w:rPr"))
+            if def_rpr is not None:
+                _configure_rpr_fonts(def_rpr, "宋体", "Times New Roman")
 
     section = doc.sections[0]
     section.page_width = Cm(21.0)
@@ -794,7 +827,7 @@ def _write_docx_from_markdown(
     font = style.font
     font.name = "Times New Roman"
     font.size = Pt(12)
-    style.element.rPr.rFonts.set(qn("w:eastAsia"), "宋体")
+    _configure_rpr_fonts(style.element.get_or_add_rPr(), "宋体", "Times New Roman")
     pf = style.paragraph_format
     pf.line_spacing = 1.5
     pf.space_after = Pt(0)
@@ -805,7 +838,9 @@ def _write_docx_from_markdown(
         hs.font.name = "Times New Roman"
         hs.font.size = Pt(16 - level * 2)
         hs.font.bold = True
-        hs.element.rPr.rFonts.set(qn("w:eastAsia"), "黑体")
+        hs.font.color.rgb = RGBColor(0x00, 0x00, 0x00)
+        hs.paragraph_format.keep_with_next = True
+        _configure_rpr_fonts(hs.element.get_or_add_rPr(), "黑体", "Times New Roman")
 
     lines = md_text.split("\n")
     footnotes_map: Dict[str, str] = {}
@@ -836,8 +871,7 @@ def _write_docx_from_markdown(
         if not font_cn:
             return
         rpr = run._r.get_or_add_rPr()
-        rfonts = rpr.get_or_add_rFonts()
-        rfonts.set(qn("w:eastAsia"), font_cn)
+        _configure_rpr_fonts(rpr, font_cn, "Times New Roman")
 
     def _emit_plain_or_sup(paragraph, chunk: str, allow_sup: bool, bold: bool = False, italic: bool = False, font_cn: Optional[str] = None, pt_size: Optional[float] = None):
         if not chunk:
@@ -1043,8 +1077,9 @@ def _write_docx_from_markdown(
                             sep_spec = sep_row[c_i].strip() if c_i < len(sep_row) else ""
                             if c_i > 0 and (sep_spec.endswith(":") or sep_spec.startswith(":")):
                                 cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                            _parse_inline(cp, val_txt, allow_sup=(r_i > 0), pt_size=10.5)
+                            _parse_inline(cp, val_txt, allow_sup=(r_i > 0), font_cn=("黑体" if r_i == 0 else "宋体"), pt_size=10.5)
                             if r_i == 0:
+                                cp.paragraph_format.keep_with_next = True
                                 for run in cp.runs:
                                     run.bold = True
                     _set_three_line_table_borders(tbl)

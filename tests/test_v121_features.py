@@ -135,6 +135,23 @@ def test_write_docx_superscript_abstract_kaiti_caption_centering_and_footer_page
     footer_xml = doc.sections[0].footer._element.xml
     assert "PAGE" in footer_xml
 
+    # OOXML 中文字体与语区保障：无 *Theme 主题字体覆写、zh-CN 东亚语区、标题纯黑黑体、表头黑体/表体宋体
+    styles_xml = doc.styles.element.xml
+    assert 'eastAsia="zh-CN"' in styles_xml
+    assert 'eastAsia="en-US"' not in styles_xml
+    for sid, expected_ea in [("Normal", "宋体"), ("Heading 1", "黑体"), ("Heading 2", "黑体"), ("Heading 3", "黑体")]:
+        st = doc.styles[sid]
+        rf = st.element.rPr.rFonts
+        for theme_attr in ("asciiTheme", "eastAsiaTheme", "hAnsiTheme", "cstheme"):
+            assert rf.get(qn(f"w:{theme_attr}")) is None
+        assert rf.get(qn("w:eastAsia")) == expected_ea
+        assert rf.get(qn("w:ascii")) == "Times New Roman"
+        if sid.startswith("Heading"):
+            assert str(st.font.color.rgb) == "000000"
+    assert doc.tables[0].rows[0].cells[0].paragraphs[0].runs[0]._r.rPr.rFonts.get(qn("w:eastAsia")) == "黑体"
+    assert doc.tables[0].rows[0].cells[0].paragraphs[0].paragraph_format.keep_with_next is True
+    assert doc.tables[0].rows[1].cells[0].paragraphs[0].runs[0]._r.rPr.rFonts.get(qn("w:eastAsia")) == "宋体"
+
 
 def test_read_paper_preserves_interleaved_table_order_and_patch_docx_replaces_refs_with_superscript(tmp_path):
     orig_path = tmp_path / "draft.docx"
