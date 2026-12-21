@@ -696,6 +696,7 @@ def _connect_remote_browser(browser: str, port: int = _DEFAULT_DEBUG_PORT) -> "w
             _log(f"[cnki] 本地驱动直连失败，回退 Selenium Manager: {local_err}")
 
     try:
+        _log(f"[cnki] 正在启动 {browser}，首次启动可能需要下载驱动...")
         driver = DriverClass(options=options)
     except Exception as first_err:
         if not local_driver or prefer_local:
@@ -966,6 +967,24 @@ def _ensure_selenium_cache():
             _log(f"[cnki] 缓存目录降级也失败: {e}")
 
 
+def _windows_file_version(path: str) -> Tuple[int, ...]:
+    """读取 Windows 可执行文件的版本资源，不运行文件或引入 pywin32。"""
+    import ctypes
+
+    api = ctypes.windll.version
+    size = api.GetFileVersionInfoSizeW(path, None)
+    if size:
+        data = ctypes.create_string_buffer(size)
+        if api.GetFileVersionInfoW(path, 0, size, data):
+            # VS_FIXEDFILEINFO starts with signature, struct version, file MS/LS.
+            fields = ctypes.POINTER(ctypes.c_uint32)()
+            length = ctypes.c_uint()
+            if (api.VerQueryValueW(data, "\\", ctypes.byref(fields), ctypes.byref(length))
+                    and length.value >= 16 and fields[0] == 0xFEEF04BD):
+                return divmod(fields[2], 65536) + divmod(fields[3], 65536)
+    return ()
+
+
 def _find_local_driver(browser: str) -> Optional[str]:
     """查找已安装的浏览器驱动（当 Selenium Manager 无法联网下载时使用）。
 
@@ -985,8 +1004,24 @@ def _find_local_driver(browser: str) -> Optional[str]:
     if sys.platform == "win32":
         driver_name += ".exe"
 
+    # Respect explicit overrides above. Edge requires matching major.minor.build.
+    edge_build = ()
+    if sys.platform == "win32" and browser == "edge":
+        exe = _find_browser_exe(browser)
+        if exe:
+            edge_build = _windows_file_version(str(exe))[:3]
+
+    def compatible(path: str) -> bool:
+        if not edge_build:
+            return True
+        build = _windows_file_version(path)[:3]
+        if build and build != edge_build:
+            _log(f"[cnki] 跳过不兼容的 Edge 驱动 {build}，浏览器版本 {edge_build}")
+            return False
+        return True
+
     found = shutil.which(driver_name)
-    if found:
+    if found and compatible(found):
         _log(f"[cnki] 在 PATH 中找到驱动: {found}")
         return found
 
@@ -1009,6 +1044,8 @@ def _find_local_driver(browser: str) -> Optional[str]:
             for root, _dirs, files in os.walk(str(se_cache)):
                 if driver_name in files:
                     cached_candidates.append(os.path.join(root, driver_name))
+    if edge_build:
+        cached_candidates = [p for p in cached_candidates if compatible(p)]
     if cached_candidates:
         def _ver_key(path_str: str) -> tuple:
             nums = tuple(int(x) for x in re.findall(r"\d+", path_str))
@@ -1042,7 +1079,7 @@ def _find_local_driver(browser: str) -> Optional[str]:
                 continue
             for entry in os.listdir(app_dir):
                 candidate = os.path.join(app_dir, entry, driver_name)
-                if os.path.isfile(candidate):
+                if os.path.isfile(candidate) and compatible(candidate):
                     _log(f"[cnki] 在浏览器安装目录找到驱动: {candidate}")
                     return candidate
 
@@ -1061,7 +1098,7 @@ def _find_local_driver(browser: str) -> Optional[str]:
                 try:
                     info = _json.loads(result.stdout)
                     driver_path = info.get("result", {}).get("driver_path", "")
-                    if driver_path and os.path.isfile(driver_path):
+                    if driver_path and os.path.isfile(driver_path) and compatible(driver_path):
                         _log(f"[cnki] selenium-manager --offline 找到驱动: {driver_path}")
                         return driver_path
                 except (ValueError, KeyError):
@@ -1380,6 +1417,7 @@ def _create_driver(browser: str = None, headless: bool = False) -> "webdriver.Re
     # 策略 1: 正常方式启动（含本地驱动回退）
     if driver is None:
         try:
+            _log(f"[cnki] 正在启动 {browser}，首次启动可能需要下载驱动...")
             driver = DriverClass(options=options)
             driver._scholar_reused = False
         except Exception as e:
