@@ -27,9 +27,17 @@ except ImportError:
     BeautifulSoup = None
 
 def _cache_dir() -> Path:
-    d = Path.cwd() / ".scholar-kit"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    try:
+        from config import cache_dir
+        return cache_dir("cache", create=True)
+    except ImportError:
+        d = Path.cwd() / ".scholar-kit" / "cache"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+
+def _legacy_cache_file(key: str) -> Path:
+    return Path.cwd() / ".scholar-kit" / f"{key}.json"
 
 
 def _get_cache_ttl_hours() -> int:
@@ -60,6 +68,7 @@ CACHE_TTL_BY_SOURCE = {
     "openalex": 24 * 7,      # 7 天（更新较慢）
     "semantic_scholar": 24 * 3,  # 3 天
     "arxiv": 24,             # 1 天（更新快）
+    "pubmed": 24 * 3,        # 3 天（Europe PMC / PubMed）
     "cnki": 24 * 7,          # 7 天
     "nssd": 24 * 7,          # 7 天
     "crossref": 24 * 30,     # 30 天（元数据稳定）
@@ -103,8 +112,12 @@ def _cache_key(prefix: str, query: str) -> str:
 
 
 def _cache_get(key: str, source: str = "default", query: str = ""):
-    """获取缓存，支持智能 TTL"""
+    """获取缓存，支持智能 TTL（兼容旧版根目录缓存文件）"""
     path = _cache_dir() / f"{key}.json"
+    if not path.exists():
+        legacy = _legacy_cache_file(key)
+        if legacy.exists():
+            path = legacy
     if not path.exists():
         return None
     try:
@@ -146,6 +159,7 @@ API_FALLBACK_CHAIN = {
     "semantic": ["openalex", "arxiv"],
     "semantic_scholar": ["openalex", "arxiv"],
     "arxiv": ["openalex", "semantic_scholar"],
+    "pubmed": ["openalex", "semantic_scholar"],
     "nssd": ["openalex"],
     "dblp": ["openalex", "semantic_scholar"],
     "base": ["openalex"],
@@ -239,17 +253,18 @@ def search_openalex(query: str, limit: int = 10, year_from: int = None, year_to:
         "mailto": _get_mailto(),
     }
 
-    # 根据 field 参数调整搜索方式
+    # 根据 field 参数调整搜索方式（默认检索标题+摘要而非全文，彻底杜绝 --sort citations 时无关万引长综述霸榜）
     filters = []
+    used_ta_filter = False
     if field == "title":
-        # 标题搜索使用 display_name.search filter
         filters.append(f"display_name.search:{query}")
     elif field == "abstract":
-        # 摘要搜索使用 abstract.search filter
         filters.append(f"abstract.search:{query}")
-    else:
-        # 默认全文搜索使用 search 参数
+    elif field == "fulltext":
         params["search"] = query
+    else:
+        filters.append(f"title_and_abstract.search:{query}")
+        used_ta_filter = True
 
     # 添加排序参数
     if sort == "citations":
@@ -264,21 +279,37 @@ def search_openalex(query: str, limit: int = 10, year_from: int = None, year_to:
     if year_to is not None:
         filters.append(f"to_publication_date:{year_to}-12-31")
 
-    # 高级过滤：作者（API 支持）
+    # 高级过滤：作者（新版 OpenAlex 使用 raw_author_name.search，旧版 authorships.author.display_name.search 已 400 废弃）
     if author:
-        filters.append(f"authorships.author.display_name.search:{author}")
+        filters.append(f"raw_author_name.search:{author}")
 
-    # 高级过滤：学科领域（API 支持）
     if field_of_study:
-        filters.append(f"concepts.display_name.search:{field_of_study}")
+        params["per_page"] = min(max(limit * 3, 30), 50)
 
     if filters:
         params["filter"] = ",".join(filters)
 
     data = _http_get("https://api.openalex.org/works", params=params)
+    # 若标题+摘要无结果，自动回退一次全文 search 参数以兼顾检全率
+    if used_ta_filter and (not data or not data.get("results")):
+        fallback_filters = [f for f in filters if not f.startswith("title_and_abstract.search:")]
+        fb_params = dict(params, search=query)
+        if fallback_filters:
+            fb_params["filter"] = ",".join(fallback_filters)
+        else:
+            fb_params.pop("filter", None)
+        data = _http_get("https://api.openalex.org/works", params=fb_params)
     if not data or "results" not in data:
         return []
 
+    _MAINSTREAM_PUBLISHERS = (
+        "elsevier", "springer", "nature", "wiley", "taylor & francis", "routledge",
+        "sage", "oxford university press", "cambridge university press", "ieee",
+        "association for computing machinery", "emerald", "johns hopkins",
+        "university of chicago", "mit press", "american psychological", "american economic",
+        "american sociological", "public library of science", "plos", "frontiers", "mdpi",
+    )
+    crossref_budget = 2
     results = []
     for w in data["results"]:
         authors = ", ".join(
@@ -311,23 +342,50 @@ def search_openalex(query: str, limit: int = 10, year_from: int = None, year_to:
             ]
         abstract = _invert_abstract(w.get("abstract_inverted_index"))
 
-        # 摘要质量增强：如果摘要为空且有 DOI，尝试从 Crossref 获取
-        if not abstract and doi:
+        # 提取卷、期、页码（OpenAlex 原生 biblio 字段，避免引用漏页码）
+        biblio = w.get("biblio") or {}
+        volume = str(biblio.get("volume") or "").strip()
+        issue = str(biblio.get("issue") or "").strip()
+        fp = str(biblio.get("first_page") or "").strip()
+        lp = str(biblio.get("last_page") or "").strip()
+        pages = f"{fp}-{lp}" if (fp and lp and fp != lp) else (fp or lp)
+
+        # 摘要增强：仅对前 2 条缺失摘要的条目尝试一次 Crossref，其余页码补全留给 cite/export 阶段按需执行（避免串行阻塞 30s+）
+        if not abstract and doi and crossref_budget > 0:
+            crossref_budget -= 1
             try:
                 crossref_data = resolve_crossref(doi)
-                if crossref_data and crossref_data.get("abstract"):
-                    abstract = crossref_data["abstract"]
+                if crossref_data:
+                    if not abstract and crossref_data.get("abstract"):
+                        abstract = crossref_data["abstract"]
+                    if not volume and crossref_data.get("volume"):
+                        volume = str(crossref_data["volume"])
+                    if not issue and crossref_data.get("issue"):
+                        issue = str(crossref_data["issue"])
+                    if not pages and crossref_data.get("pages"):
+                        pages = str(crossref_data["pages"])
             except Exception:
                 pass  # 静默失败，不影响主流程
 
-        # 添加摘要质量标记
+        # 添加摘要质量与英文刊物出版方层级标记
         abstract_quality = "full" if len(abstract) > 200 else "partial" if abstract else "none"
+        host_org = str(src.get("host_organization_name") or "").strip()
+        cited_cnt = int(w.get("cited_by_count") or 0)
+        is_mainstream = any(pub in host_org.lower() for pub in _MAINSTREAM_PUBLISHERS) or cited_cnt >= 15
+        venue_tier = "mainstream" if is_mainstream else ("doaj_oa" if src.get("is_in_doaj") else "general")
+        raw_issns = src.get("issn") or ([] if not src.get("issn_l") else [src.get("issn_l")])
 
-        results.append({
+        entry = {
             "title": w.get("title", ""),
             "authors": authors,
             "year": w.get("publication_year"),
             "journal": src.get("display_name", ""),
+            "issn": raw_issns,
+            "publisher": host_org,
+            "venue_tier": venue_tier,
+            "volume": volume,
+            "issue": issue,
+            "pages": pages,
             "doi": doi,
             "cited_by": w.get("cited_by_count", 0),
             "url": w.get("id", ""),
@@ -337,12 +395,27 @@ def search_openalex(query: str, limit: int = 10, year_from: int = None, year_to:
             "oa_url": w.get("open_access", {}).get("oa_url", ""),
             "keywords": keywords,
             "source": "OpenAlex",
-        })
+        }
+        try:
+            from venues import annotate_venue_quality
+            annotate_venue_quality(entry)
+        except Exception:
+            pass
+        results.append(entry)
 
-    # 高级过滤：期刊（客户端过滤，因为 API 过滤不可靠）
+    # 高级过滤：期刊与学科领域（客户端过滤，新版 OpenAlex concepts.display_name.search 已 400 废弃）
     if journal:
         journal_lower = journal.lower()
         results = [r for r in results if journal_lower in r.get("journal", "").lower()]
+    if field_of_study:
+        fos_lower = field_of_study.lower()
+        fos_matched = [
+            r for r in results
+            if any(fos_lower in str(kw).lower() for kw in (r.get("keywords") or []))
+            or fos_lower in str(r.get("title") or "").lower()
+            or fos_lower in str(r.get("abstract") or "").lower()
+        ]
+        results = fos_matched[:limit] if fos_matched else results[:limit]
 
     _cache_set(cache_key, results, source="openalex")
     return results
@@ -390,7 +463,7 @@ def search_semantic_scholar(query: str, limit: int = 10, year_from: int = None, 
         "query": query,
         "limit": min(limit, 100),
         "offset": offset,
-        "fields": "title,authors,year,abstract,url,citationCount,externalIds,isOpenAccess,openAccessPdf,fieldsOfStudy,venue",
+        "fields": "title,authors,year,abstract,url,citationCount,externalIds,isOpenAccess,openAccessPdf,fieldsOfStudy,venue,journal",
     }
     # 添加排序参数
     if sort == "citations":
@@ -422,13 +495,18 @@ def search_semantic_scholar(query: str, limit: int = 10, year_from: int = None, 
             stopwords = {"the", "a", "an", "of", "in", "on", "for", "with", "to", "and", "or", "from", "by", "at", "as"}
             fos = [w for w in title_words if len(w) > 3 and w not in stopwords][:5]
 
-        venue = p.get("venue", "") or ""
+        j_info = p.get("journal") or {}
+        venue = p.get("venue", "") or j_info.get("name", "") or ""
+        s2_vol = str(j_info.get("volume") or "").strip()
+        s2_pages = str(j_info.get("pages") or "").strip()
 
         results.append({
             "title": p.get("title", ""),
             "authors": ", ".join(a.get("name", "") for a in p.get("authors", [])),
             "year": p.get("year"),
             "journal": venue,
+            "volume": s2_vol,
+            "pages": s2_pages,
             "doi": ext_ids.get("DOI", ""),
             "arxiv_id": ext_ids.get("ArXiv", ""),
             "cited_by": p.get("citationCount", 0),
@@ -472,26 +550,39 @@ def search_semantic_scholar(query: str, limit: int = 10, year_from: int = None, 
 
 def resolve_crossref(doi: str) -> dict | None:
     """用 DOI 获取完整元数据（卷期页码等）"""
-    cache_key = _cache_key("crossref", doi)
+    clean_doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (doi or "").strip(), flags=re.I)
+    if not clean_doi:
+        return None
+    cache_key = _cache_key("crossref", clean_doi)
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
-    data = _http_get(f"https://api.crossref.org/works/{quote(doi, safe='')}")
+    data = _http_get(f"https://api.crossref.org/works/{quote(clean_doi, safe='')}")
     if not data or "message" not in data:
         return None
 
     msg = data["message"]
     authors_raw = msg.get("author", [])
-    authors = ", ".join(
-        f"{a.get('family', '')} {a.get('given', '')}".strip()
-        for a in authors_raw
-    )
+    formatted_authors = []
+    for a in authors_raw:
+        fam = (a.get("family") or "").strip()
+        giv = (a.get("given") or "").strip()
+        if any("\u4e00" <= c <= "\u9fff" for c in (fam + giv)):
+            full = f"{fam}{giv}".strip()
+        else:
+            full = f"{giv} {fam}".strip()
+        if full:
+            formatted_authors.append(full)
+    authors = "; ".join(formatted_authors)
 
     published = msg.get("published-print") or msg.get("published-online") or {}
     parts = published.get("date-parts") or [[None]]
     date_parts = parts[0] if parts else [None]
     year = date_parts[0] if date_parts else None
+    raw_abs = msg.get("abstract") or ""
+    clean_abs = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw_abs)).strip()
+    clean_abs = re.sub(r"^abstract\s*[:.]?\s*", "", clean_abs, flags=re.I)
 
     result = {
         "title": (msg.get("title") or [""])[0],
@@ -501,11 +592,11 @@ def resolve_crossref(doi: str) -> dict | None:
         "volume": msg.get("volume", ""),
         "issue": msg.get("issue", ""),
         "pages": msg.get("page", ""),
-        "doi": msg.get("DOI", ""),
+        "doi": msg.get("DOI", "") or clean_doi,
         "issn": (msg.get("ISSN") or [""])[0],
         "publisher": msg.get("publisher", ""),
         "type": msg.get("type", ""),
-        "abstract": msg.get("abstract", ""),
+        "abstract": clean_abs,
         "source": "Crossref",
     }
 
@@ -517,14 +608,17 @@ def resolve_crossref(doi: str) -> dict | None:
 
 def resolve_unpaywall(doi: str, email: str = None) -> dict | None:
     """查找论文的开放获取 PDF 链接"""
+    clean_doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", (doi or "").strip(), flags=re.I)
+    if not clean_doi:
+        return None
     if email is None:
         email = _get_mailto()
-    cache_key = _cache_key("unpaywall", doi)
+    cache_key = _cache_key("unpaywall", clean_doi)
     cached = _cache_get(cache_key)
     if cached is not None:
         return cached
 
-    data = _http_get(f"https://api.unpaywall.org/v2/{quote(doi, safe='')}", params={"email": email})
+    data = _http_get(f"https://api.unpaywall.org/v2/{quote(clean_doi, safe='')}", params={"email": email})
     if not data:
         return None
 
@@ -535,7 +629,7 @@ def resolve_unpaywall(doi: str, email: str = None) -> dict | None:
         "oa_status": data.get("oa_status", ""),
         "journal": data.get("journal_name", ""),
         "title": data.get("title", ""),
-        "doi": doi,
+        "doi": clean_doi,
         "source": "Unpaywall",
     }
 
@@ -675,11 +769,19 @@ def search_nssd(query: str, limit: int = 10, year_from: int = None, year_to: int
         year_match = re.search(r"(\d{4})", year_text)
         year = int(year_match.group(1)) if year_match else None
 
+        full_row_txt = item.get_text(" ", strip=True)
+        iss_m = re.search(r"第\s*(\d+)\s*期|\((\d+)\)", full_row_txt)
+        issue_val = (iss_m.group(1) or iss_m.group(2) or "").lstrip("0") if iss_m else ""
+        pg_m = re.search(r"(\d+[-–—]\d+)\s*页|[:：]\s*(\d+[-–—]\d+)", full_row_txt)
+        pages_val = (pg_m.group(1) or pg_m.group(2) or "").replace("–", "-").replace("—", "-") if pg_m else ""
+
         results.append({
             "title": title,
             "authors": authors,
             "year": year,
             "journal": journal,
+            "issue": issue_val,
+            "pages": pages_val,
             "doi": "",
             "cited_by": 0,
             "url": href,
@@ -718,7 +820,10 @@ def search_dblp(query: str, limit: int = 10, year_from: int = None, year_to: int
     }
 
     data = _http_get("https://dblp.org/search/publ/api", params=params)
-    if not data or "result" not in data:
+    if not isinstance(data, dict) or "result" not in data:
+        if isinstance(data, str) and ("not a bot" in data.lower() or "anubis" in data.lower()):
+            import sys as _sys
+            print("[dblp] dblp.org 当前开启了人机验证网关拦截，建议改用 --source openalex --core CCF-A,CCF-B", file=_sys.stderr)
         return []
 
     hits = data.get("result", {}).get("hits", {}).get("hit", [])
@@ -759,14 +864,20 @@ def search_dblp(query: str, limit: int = 10, year_from: int = None, year_to: int
         url = info.get("url", "")
         ee = info.get("ee", "")  # 电子版链接
 
-        # 解析类型
+        # 解析类型与卷期页码
         doc_type = info.get("type", "")
+        volume = str(info.get("volume") or "").strip()
+        issue = str(info.get("number") or "").strip()
+        pages = str(info.get("pages") or "").strip()
 
-        results.append({
+        dblp_entry = {
             "title": info.get("title", ""),
             "authors": authors,
             "year": year,
             "journal": venue,
+            "volume": volume,
+            "issue": issue,
+            "pages": pages,
             "doi": doi,
             "cited_by": 0,  # DBLP 不提供引用数
             "url": url,
@@ -776,7 +887,13 @@ def search_dblp(query: str, limit: int = 10, year_from: int = None, year_to: int
             "oa_url": ee if isinstance(ee, str) else "",
             "source": "DBLP",
             "doc_type": doc_type,  # Conference Paper, Journal Article, etc.
-        })
+        }
+        try:
+            from venues import annotate_venue_quality
+            annotate_venue_quality(dblp_entry)
+        except Exception:
+            pass
+        results.append(dblp_entry)
 
     _cache_set(cache_key, results, source="dblp")
     return results
@@ -894,6 +1011,121 @@ def search_base(query: str, limit: int = 10, year_from: int = None, year_to: int
     return results
 
 
+# ── PubMed / Europe PMC ───────────────────────────────
+
+def search_pubmed(
+    query: str,
+    limit: int = 10,
+    year_from: int = None,
+    year_to: int = None,
+    sort: str = "relevance",
+    field: str = "default",
+    journal: str = None,
+    author: str = None,
+    page: int = 1,
+) -> list[dict]:
+    """通过官方免 Key 的 Europe PMC REST API 检索 PubMed / MEDLINE 生物医学与生命科学文献（一次返回完整摘要与卷期页码）。"""
+    cache_key = _cache_key("pubmed", f"{query}_{limit}_{year_from}_{year_to}_{sort}_{field}_{journal}_{author}_{page}")
+    cached = _cache_get(cache_key, source="pubmed", query=query)
+    if cached is not None:
+        return cached
+
+    q_parts = []
+    if field == "title":
+        q_parts.append(f'TITLE:"{query}"')
+    elif field == "abstract":
+        q_parts.append(f'ABSTRACT:"{query}"')
+    else:
+        q_parts.append(f"({query})")
+
+    if author:
+        q_parts.append(f'AUTH:"{author}"')
+    if journal:
+        q_parts.append(f'JOURNAL:"{journal}"')
+    if year_from is not None or year_to is not None:
+        y_lo = year_from or 1900
+        y_hi = year_to or datetime.now().year
+        q_parts.append(f"PUB_YEAR:[{y_lo} TO {y_hi}]")
+
+    full_query = " AND ".join(q_parts)
+    if sort == "citations":
+        full_query += " sort_cited:y"
+    elif sort == "date":
+        full_query += " sort_date:y"
+
+    params = {
+        "query": full_query,
+        "format": "json",
+        "resultType": "core",
+        "pageSize": min(max(limit, 1), 100),
+        "page": max(page, 1),
+    }
+
+    data = _http_get("https://www.ebi.ac.uk/europepmc/webservices/rest/search", params=params)
+    if not isinstance(data, dict):
+        return []
+    raw_items = (data.get("resultList") or {}).get("result") or []
+    if not raw_items:
+        return []
+
+    results = []
+    for item in raw_items[:limit]:
+        j_info = item.get("journalInfo") or {}
+        j_obj = j_info.get("journal") or {}
+        journal_title = j_obj.get("title") or item.get("journalTitle") or ""
+        volume = str(j_info.get("volume") or item.get("journalVolume") or "").strip()
+        issue = str(j_info.get("issue") or item.get("issue") or "").strip()
+        pages = str(item.get("pageInfo") or "").strip()
+        pmid = str(item.get("pmid") or "").strip()
+        pmcid = str(item.get("pmcid") or "").strip()
+        doi = str(item.get("doi") or "").strip()
+        pub_year = item.get("pubYear")
+        try:
+            year_val = int(pub_year) if pub_year else None
+        except (TypeError, ValueError):
+            year_val = None
+
+        kw_list = (item.get("keywordList") or {}).get("keyword") or []
+        keywords = [str(k).strip() for k in kw_list if k][:10]
+        is_oa = str(item.get("isOpenAccess") or "").upper() == "Y"
+        url = (
+            f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/"
+            if pmid else (f"https://doi.org/{doi}" if doi else f"https://europepmc.org/article/PMC/{pmcid}")
+        )
+        oa_url = f"https://europepmc.org/articles/{pmcid}?pdf=render" if (is_oa and pmcid) else ""
+
+        pm_issns = [x for x in (j_obj.get("issn"), j_obj.get("essn")) if x]
+        pm_entry = {
+            "title": (item.get("title") or "").strip().rstrip("."),
+            "authors": (item.get("authorString") or "").strip().rstrip("."),
+            "year": year_val,
+            "journal": journal_title,
+            "issn": pm_issns,
+            "volume": volume,
+            "issue": issue,
+            "pages": pages,
+            "doi": doi,
+            "pmid": pmid,
+            "pmcid": pmcid,
+            "cited_by": int(item.get("citedByCount") or 0),
+            "url": url,
+            "abstract": (item.get("abstractText") or "").strip(),
+            "keywords": keywords,
+            "is_oa": is_oa,
+            "oa_url": oa_url,
+            "source": "PubMed",
+        }
+        try:
+            from venues import annotate_venue_quality
+            annotate_venue_quality(pm_entry)
+        except Exception:
+            pass
+        results.append(pm_entry)
+
+    _cache_set(cache_key, results, source="pubmed")
+    return results
+
+
 # ── 聚合搜索 ─────────────────────────────────────────
 
 def search_with_fallback(query: str, primary_source: str, limit: int = 10,
@@ -926,6 +1158,7 @@ def search_with_fallback(query: str, primary_source: str, limit: int = 10,
         "semantic_scholar": search_semantic_scholar,
         "semantic": search_semantic_scholar,
         "arxiv": search_arxiv,
+        "pubmed": search_pubmed,
         "nssd": search_nssd,
         "dblp": search_dblp,
         "base": search_base,
@@ -944,6 +1177,13 @@ def search_with_fallback(query: str, primary_source: str, limit: int = 10,
                 page=kwargs.get("page", 1),
                 **common,
             )
+        if source_name == "pubmed":
+            pm_kwargs = {
+                key: value
+                for key, value in kwargs.items()
+                if key in ("field", "journal", "author", "page")
+            }
+            return source_func(query, sort=sort, **common, **pm_kwargs)
         if source_name in ("openalex", "semantic", "semantic_scholar"):
             api_kwargs = {
                 key: value
@@ -1167,41 +1407,72 @@ def _openalex_to_doi(openalex_url: str) -> Optional[str]:
 
 # ── 结果去重 ──────────────────────────────────────────
 
+def _merge_duplicate_paper(base: dict, extra: dict) -> None:
+    """跨源去重时，把后续重复条目的缺失字段（如页码、卷期、DOI、OA链接、摘要）合并进主条目。"""
+    for k in ("volume", "issue", "pages", "doi", "pmid", "pmcid", "cnki_id", "oa_url", "journal"):
+        if extra.get(k) and not base.get(k):
+            base[k] = extra[k]
+    if extra.get("is_oa") and not base.get("is_oa"):
+        base["is_oa"] = True
+    if extra.get("is_core") and not base.get("is_core"):
+        base["is_core"] = True
+        if extra.get("core_type") and not base.get("core_type"):
+            base["core_type"] = extra["core_type"]
+    if len(str(extra.get("abstract") or "")) > len(str(base.get("abstract") or "")):
+        base["abstract"] = extra["abstract"]
+    if extra.get("keywords") and not base.get("keywords"):
+        base["keywords"] = extra["keywords"]
+    try:
+        if int(extra.get("cited_by") or 0) > int(base.get("cited_by") or 0):
+            base["cited_by"] = int(extra["cited_by"])
+    except (TypeError, ValueError):
+        pass
+
+
 def deduplicate_results(results: list[dict]) -> list[dict]:
-    """基于 DOI 和标题去重，保留第一个出现的版本。
+    """基于 CNKI 唯一标识、规范化 DOI 和标题去重，并自动融合多源互补字段（如页码、摘要、OA链接）。
 
-    优先级：DOI 精确匹配 > 标题相似度 > 保留
-
-    Args:
-        results: 搜索结果列表
-
-    Returns:
-        去重后的结果列表
+    优先级：CNKI ID 精确匹配 > DOI 精确匹配 > 标题标准化匹配 > 保留
     """
-    seen_dois = set()
-    seen_titles = set()
-    unique = []
+    idx_by_cnki_id: dict[str, int] = {}
+    idx_by_doi: dict[str, int] = {}
+    idx_by_title: dict[str, int] = {}
+    unique: list[dict] = []
 
     for r in results:
-        # DOI 去重（精确匹配）
-        doi = (r.get("doi") or "").lower().strip()
-        if doi and doi in seen_dois:
-            continue
-        if doi:
-            seen_dois.add(doi)
+        cnki_id = (r.get("cnki_id") or "").upper().strip()
+        raw_doi = (r.get("doi") or "").strip()
+        clean_doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", raw_doi, flags=re.I)
+        if clean_doi and raw_doi != clean_doi:
+            r = dict(r, doi=clean_doi)
+        doi_key = clean_doi.lower()
 
-        # 标题去重（标准化后精确匹配）
-        title = (r.get("title") or "").lower().strip()
-        # 移除多余空格和标点
-        title = re.sub(r'\s+', ' ', title)
-        title = re.sub(r'[^\w\s]', '', title)
+        raw_t = (r.get("title") or "").lower().strip()
+        if any("\u4e00" <= c <= "\u9fff" for c in raw_t):
+            title_key = re.sub(r"\W+", "", raw_t)
+        else:
+            title_key = re.sub(r"[^\w\s]", "", re.sub(r"\s+", " ", raw_t)).strip()
 
-        if title and title in seen_titles:
-            continue
-        if title:
-            seen_titles.add(title)
+        hit_idx = None
+        if cnki_id and cnki_id in idx_by_cnki_id:
+            hit_idx = idx_by_cnki_id[cnki_id]
+        elif doi_key and doi_key in idx_by_doi:
+            hit_idx = idx_by_doi[doi_key]
+        elif title_key and title_key in idx_by_title:
+            hit_idx = idx_by_title[title_key]
 
-        unique.append(r)
+        if hit_idx is not None:
+            _merge_duplicate_paper(unique[hit_idx], r)
+        else:
+            new_idx = len(unique)
+            item_copy = dict(r)
+            unique.append(item_copy)
+            if cnki_id:
+                idx_by_cnki_id[cnki_id] = new_idx
+            if doi_key:
+                idx_by_doi[doi_key] = new_idx
+            if title_key:
+                idx_by_title[title_key] = new_idx
 
     return unique
 
@@ -1209,30 +1480,63 @@ def deduplicate_results(results: list[dict]) -> list[dict]:
 # ── 质量评分 ──────────────────────────────────────────
 
 def calculate_quality_score(paper: dict) -> float:
-    """计算论文质量分数（0-100）。
+    """计算论文质量分数（0-100），兼容英文开放 API 与知网/NSSD 中文文献双轨特征。
 
-    评分维度：
-    - 摘要完整性（0-30）
-    - DOI 存在（20）
-    - 被引次数（0-20，对数归一化）
-    - 关键词存在（10）
-    - 开放获取（10）
-    - 数据源可靠性（5）
-    - 年份新近性（0-10）
-
-    Args:
-        paper: 论文字典
-
-    Returns:
-        质量分数（0-100）
+    背景：知网列表页默认不直接内联摘要与 DOI，若直接套用英文 OA 字段权重，会导致
+    被引数千次的 CSSCI 权威期刊论文仅得 ~20 分、远低于无引用的 arXiv 预印本。
+    因此对知网/NSSD 中文条目结合核心期刊收录 (`is_core`)、被引频次 (`cited_by`)、
+    下载频次 (`downloads`)、期刊载体与时效性进行均衡校准。
     """
     import math
     from datetime import datetime
 
-    score = 0.0
+    source = str(paper.get("source") or "")
+    abstract = str(paper.get("abstract") or "")
+    cited_by = int(paper.get("cited_by") or 0)
+    downloads = int(paper.get("downloads") or 0)
+    keywords = paper.get("keywords") or []
+    year = paper.get("year")
+    is_cn_source = source in ("CNKI", "CNKI-export", "NSSD") or any(
+        k in str(paper.get("core_type") or "") for k in ("北大", "CSSCI", "CSCD", "AMI", "WJCI")
+    )
 
-    # 摘要完整性
-    abstract = paper.get("abstract", "")
+    recency_bonus = 0.0
+    if year:
+        try:
+            age = datetime.now().year - int(year)
+            if 0 <= age <= 5:
+                recency_bonus = float(max(0, 10 - (age * 2)))
+        except (TypeError, ValueError):
+            pass
+
+    if is_cn_source:
+        score = 8.0 if source in ("CNKI", "CNKI-export") else 5.0
+        if paper.get("journal"):
+            score += 10.0
+        if paper.get("is_core"):
+            score += 25.0
+        if paper.get("doi"):
+            score += 10.0
+        if len(abstract) > 300:
+            score += 20.0
+        elif abstract:
+            score += 12.0
+        if keywords:
+            score += 8.0
+
+        # 列表页尚未抓取详情摘要时，加大被引与下载实证影响力的鉴别权重
+        cite_cap = 22.0 if abstract else 30.0
+        cite_factor = 6.5 if abstract else 8.5
+        if cited_by > 0:
+            score += min(cite_cap, math.log10(cited_by + 1) * cite_factor)
+        if downloads > 0:
+            score += min(15.0, math.log10(downloads + 1) * 3.8)
+
+        score += recency_bonus
+        return round(min(100.0, score), 1)
+
+    # 英文 / 国际开放 API 条目评分
+    score = 0.0
     if len(abstract) > 500:
         score += 30
     elif len(abstract) > 200:
@@ -1240,40 +1544,33 @@ def calculate_quality_score(paper: dict) -> float:
     elif abstract:
         score += 10
 
-    # DOI 存在
     if paper.get("doi"):
         score += 20
 
-    # 被引次数（对数归一化）
-    cited_by = paper.get("cited_by", 0)
     if cited_by > 0:
         score += min(20, math.log10(cited_by + 1) * 5)
 
-    # 关键词存在
-    keywords = paper.get("keywords", [])
     if keywords and len(keywords) > 0:
         score += 10
 
-    # 开放获取
     if paper.get("is_oa"):
         score += 10
 
-    # 数据源可靠性
-    source = paper.get("source", "")
-    if source in ("OpenAlex", "Semantic Scholar"):
+    if source in ("OpenAlex", "Semantic Scholar", "PubMed"):
         score += 5
     elif source == "arXiv":
         score += 3
 
-    # 年份新近性（最近 5 年）
-    year = paper.get("year")
-    if year:
-        current_year = datetime.now().year
-        age = current_year - year
-        if age <= 5:
-            score += max(0, 10 - (age * 2))  # 每年递减 2 分
+    v_tags = set(paper.get("venue_tags") or [])
+    if paper.get("is_warning"):
+        score -= 25
+    elif v_tags & {"SCI", "SSCI", "AHCI", "CCF-A", "CCF-B"}:
+        score += 15
+    elif v_tags & {"ESCI", "CCF-C"}:
+        score += 6
 
-    return min(100, score)
+    score += recency_bonus
+    return round(max(0.0, min(100.0, score)), 1)
 
 
 # ── 研究趋势分析 ──────────────────────────────────────

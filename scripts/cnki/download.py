@@ -14,24 +14,46 @@ from .constants import (
     HAS_SELENIUM, REQUEST_INTERVAL, _log,
 )
 from .driver import (
-    _detect_browser, _create_driver, _load_cookies, _save_cookies,
-    _handle_captcha, check_cnki_access,
+    _detect_browser,
+    _create_driver,
+    _detect_cnki_login_wall,
+    _hide_browser,
+    _load_cookies,
+    _navigate_within_cnki,
+    _prepare_cnki_session,
+    _save_cookies,
+    _handle_captcha,
+    check_cnki_access,
+    _release_driver,
+    _safe_get,
 )
 
 def _get_batch_window_size() -> int:
     try:
         from config import get as cfg_get
-        val = cfg_get("batch_window_size", 10)
+        val = cfg_get("batch_window_size", 2)
     except ImportError:
-        val = os.environ.get("SCHOLAR_BATCH_WINDOW_SIZE", "10")
+        val = os.environ.get("SCHOLAR_BATCH_WINDOW_SIZE", "2")
     try:
         return max(1, int(val))
     except (TypeError, ValueError):
-        return 10
+        return 2
 
 BATCH_WINDOW_SIZE = _get_batch_window_size()
 COOLDOWN_MIN = 4
 COOLDOWN_MAX = 8
+
+
+def _enable_download_behavior(driver, abs_save_dir: str) -> None:
+    """在当前浏览器会话与当前标签页同时绑定下载目录（兼容多标签与远程调试连接）。"""
+    for cmd, params in (
+        ("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": abs_save_dir, "eventsEnabled": True}),
+        ("Page.setDownloadBehavior", {"behavior": "allow", "downloadPath": abs_save_dir}),
+    ):
+        try:
+            driver.execute_cdp_cmd(cmd, params)
+        except Exception:
+            pass
 
 
 def _split_evenly(items: list, max_per_batch: int) -> list[list]:
@@ -111,7 +133,10 @@ def _click_download_btn(driver, file_format: str = "pdf") -> Optional[str]:
     知网不同页面（期刊 vs 学位论文）的按钮 ID/结构不一致，
     因此先按 ID 找，再按链接文字找，确保都能命中。
     """
-    btn_id = "pdfDown" if file_format == "pdf" else "cajDown"
+    from .selectors import CNKI_SELECTORS
+
+    dl_sel = CNKI_SELECTORS["download"]
+    btn_id = dl_sel["pdf_btn_id"] if file_format == "pdf" else dl_sel["caj_btn_id"]
     btn_text = "PDF下载" if file_format == "pdf" else "CAJ下载"
 
     btn_selectors = [
@@ -124,7 +149,10 @@ def _click_download_btn(driver, file_format: str = "pdf") -> Optional[str]:
             btn = WebDriverWait(driver, 5).until(
                 EC.element_to_be_clickable((by, selector))
             )
-            btn.click()
+            try:
+                driver.execute_script("arguments[0].removeAttribute('target'); arguments[0].click();", btn)
+            except Exception:
+                btn.click()
             return file_format
         except (TimeoutException, NoSuchElementException):
             continue
@@ -134,16 +162,59 @@ def _click_download_btn(driver, file_format: str = "pdf") -> Optional[str]:
         for link in links:
             text = (link.text or "").strip()
             if text == btn_text:
-                link.click()
+                driver.execute_script("arguments[0].removeAttribute('target'); arguments[0].click();", link)
                 return file_format
             href = link.get_attribute("href") or ""
             if "download" in href and btn_text[:3] in text:
-                link.click()
+                driver.execute_script("arguments[0].removeAttribute('target'); arguments[0].click();", link)
                 return file_format
     except Exception:
         pass
 
     return None
+
+
+def _check_post_download_auth_wall(driver, pre_handles: set, keep_window: str) -> Optional[str]:
+    """点击下载按钮后快速检查是否弹出了知网登录/付费拦截标签页（无新增标签页时不调用 switch_to.window，避免唤醒后台浏览器）。"""
+    time.sleep(1.8)
+    try:
+        cur_handles = list(driver.window_handles or [])
+    except Exception:
+        return None
+
+    extra_handles = [h for h in cur_handles if h not in pre_handles]
+    if not extra_handles:
+        return _detect_cnki_login_wall(driver)
+
+    reason: Optional[str] = None
+    switched = False
+    for h in extra_handles:
+        try:
+            driver.switch_to.window(h)
+            switched = True
+            hit = _detect_cnki_login_wall(driver)
+            if hit:
+                reason = hit
+                try:
+                    driver.close()
+                except Exception:
+                    pass
+        except Exception:
+            continue
+
+    try:
+        if switched and keep_window in (driver.window_handles or []):
+            driver.switch_to.window(keep_window)
+            if not reason:
+                reason = _detect_cnki_login_wall(driver)
+    except Exception:
+        pass
+    if switched:
+        try:
+            _hide_browser(driver)
+        except Exception:
+            pass
+    return reason
 
 
 def _format_save_dir(save_dir: str, file_format: str, separate_formats: bool = True) -> str:
@@ -152,12 +223,83 @@ def _format_save_dir(save_dir: str, file_format: str, separate_formats: bool = T
     return str(Path(save_dir) / file_format.lower())
 
 
+def _heal_expired_download_url(
+    driver,
+    current_url: str,
+    hint: Optional[Dict[str, Any]] = None,
+) -> str:
+    """当知网加密详情链接 (`kcms2?v=...`) 隔天失效返回 404/错误页时，利用会话题名与期刊自动重定位新 URL。"""
+    if not hint or not hint.get("title"):
+        return current_url
+    try:
+        from .detail import _is_cnki_error_or_404
+        if not _is_cnki_error_or_404(driver):
+            return current_url
+        from .search import refresh_cnki_url
+        _log(f"[cnki-download] 详情链接已过期，正在按题名自动重定位: {hint.get('title', '')[:36]}...")
+        refreshed = refresh_cnki_url(
+            driver,
+            title=hint.get("title", ""),
+            author=hint.get("authors", ""),
+            journal=hint.get("journal", ""),
+        )
+        if refreshed:
+            hint["url"] = refreshed
+            _navigate_within_cnki(driver, refreshed)
+            _handle_captcha(driver)
+            return refreshed
+    except Exception as e:
+        _log(f"[cnki-download] 过期链接自动重定位失败: {e}")
+    return current_url
+
+
+def _open_download_tab(driver, url: str, abs_save_dir: str) -> Optional[str]:
+    """使用原生 Target.createTarget + 带 Referer 导航打开下载详情标签页，免疫浏览器弹窗拦截。"""
+    handles_before = set(getattr(driver, "window_handles", []) or [])
+    switch_to = getattr(driver, "switch_to", None)
+    if switch_to is not None and hasattr(switch_to, "new_window"):
+        try:
+            switch_to.new_window("tab")
+            new_handle = driver.current_window_handle
+            _enable_download_behavior(driver, abs_save_dir)
+            navigated = False
+            if hasattr(driver, "execute_cdp_cmd"):
+                try:
+                    driver.execute_cdp_cmd(
+                        "Page.navigate",
+                        {"url": url, "referrer": "https://kns.cnki.net/"},
+                    )
+                    navigated = True
+                except Exception:
+                    navigated = False
+            if not navigated:
+                _navigate_within_cnki(driver, url, base_delay=0.5)
+            return new_handle
+        except Exception:
+            pass
+
+    try:
+        driver.execute_script("window.open('');")
+        new_handles = set(getattr(driver, "window_handles", []) or []) - handles_before
+        if new_handles:
+            new_handle = new_handles.pop()
+            driver.switch_to.window(new_handle)
+            _enable_download_behavior(driver, abs_save_dir)
+            _safe_get(driver, url)
+            return new_handle
+    except Exception:
+        pass
+    return None
+
+
 def download_cnki(
     url: str,
     save_dir: str = "./papers",
     file_format: str = "pdf",
     fallback_format: Optional[str] = None,
     separate_formats: bool = True,
+    expected_title: str = "",
+    expected_journal: str = "",
 ) -> Dict[str, Any]:
     """
     从知网下载单篇论文。
@@ -181,22 +323,23 @@ def download_cnki(
         browser = _detect_browser()
         driver = _create_driver(browser=browser)
 
-        driver.get("https://kns.cnki.net/")
-        time.sleep(1)
-        _load_cookies(driver)
+        _prepare_cnki_session(driver)
 
-        driver.execute_cdp_cmd("Browser.setDownloadBehavior", {
-            "behavior": "allow",
-            "downloadPath": abs_save_dir,
-            "eventsEnabled": True,
-        })
+        _enable_download_behavior(driver, abs_save_dir)
 
-        driver.get(url)
-        time.sleep(REQUEST_INTERVAL)
+        _navigate_within_cnki(driver, url)
         driver = _handle_captcha(driver)
+        if expected_title:
+            url = _heal_expired_download_url(
+                driver,
+                url,
+                {"title": expected_title, "journal": expected_journal},
+            )
 
         title = _get_title(driver)
         snapshot = set(os.listdir(active_save_dir))
+        main_win = driver.current_window_handle
+        pre_click_handles = set(driver.window_handles or [])
 
         actual_format = _click_download_btn(driver, requested_format)
         fallback_used = False
@@ -205,12 +348,9 @@ def download_cnki(
             os.makedirs(fallback_save_dir, exist_ok=True)
             active_save_dir = fallback_save_dir
             abs_save_dir = os.path.abspath(active_save_dir)
-            driver.execute_cdp_cmd("Browser.setDownloadBehavior", {
-                "behavior": "allow",
-                "downloadPath": abs_save_dir,
-                "eventsEnabled": True,
-            })
+            _enable_download_behavior(driver, abs_save_dir)
             snapshot = set(os.listdir(active_save_dir))
+            pre_click_handles = set(driver.window_handles or [])
             actual_format = _click_download_btn(driver, fallback_format)
             fallback_used = bool(actual_format)
 
@@ -219,6 +359,16 @@ def download_cnki(
                     "message": "未找到{}下载按钮".format(requested_format),
                     "requested_format": requested_format,
                     "fallback_format": fallback_format}
+
+        auth_err = _check_post_download_auth_wall(driver, pre_click_handles, main_win)
+        if auth_err:
+            return {
+                "status": "error",
+                "code": "CNKI_AUTH_REQUIRED",
+                "title": title,
+                "message": auth_err,
+                "requested_format": requested_format,
+            }
 
         downloaded = _wait_for_download(active_save_dir, timeout=180, before=snapshot)
 
@@ -250,11 +400,7 @@ def download_cnki(
                 "message": str(e)}
     finally:
         if driver is not None:
-            try:
-                _save_cookies(driver)
-                driver.quit()
-            except Exception:
-                pass
+            _release_driver(driver)
 
 
 def _cleanup_orphan_tabs(driver, safe_handles: set, main_window: str):
@@ -302,60 +448,29 @@ def _save_download_progress(progress_file: Path, completed_urls: set):
 def _trigger_batch_window(
     driver, urls_window: List[str], save_dir: str, file_format: str,
     global_idx_offset: int, total: int,
+    paper_hints: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
-    """并行加载批次：先一口气开 N 个标签页让页面同时加载，再逐个切回去点下载。
-    Phase B 中途异常时 break 并把剩余 URL 推入重试，同时清理所有孤儿标签页。
-    返回 (ok_results, batch_errors, retry_urls)"""
+    """单标签静默触发批次下载：在主标签页顺序带 Referer 访问并触发浏览器异步下载流，
+    避免多标签 `switch_to.window` 触发 `Target.activateTarget` 导致浏览器无故弹到前台。"""
 
     main_window = driver.current_window_handle
     batch_meta: List[Dict[str, Any]] = []
     batch_errors = []
     retry_urls = []
     snapshot_before = set(os.listdir(save_dir))
+    abs_save_dir = os.path.abspath(save_dir)
+    handles_before = set(driver.window_handles or [])
 
-    tab_handles: List[tuple[str, str, int]] = []
-    handles_before = set(driver.window_handles)
+    _enable_download_behavior(driver, abs_save_dir)
 
     for i, url in enumerate(urls_window):
         idx = global_idx_offset + i + 1
-        _log(f"[cnki-download] [{idx}/{total}] 并行打开: {url[:80]}...")
-        orphan_handle = None
+        _log(f"[cnki-download] [{idx}/{total}] 打开详情页: {url[:80]}...")
         try:
-            before_open = set(driver.window_handles)
-            driver.execute_script("window.open('');")
-            after_open = set(driver.window_handles)
-            new_handles = after_open - before_open
-            if not new_handles:
-                _log(f"[cnki-download] [{idx}/{total}] 未能打开新标签")
-                batch_errors.append({"url": url, "code": "CNKI_DOWNLOAD_FAILED", "error": "无法打开新标签页"})
-                continue
-            orphan_handle = new_handles.pop()
-            driver.switch_to.window(orphan_handle)
-            driver.get(url)
-            tab_handles.append((url, orphan_handle, idx))
-            orphan_handle = None
-        except Exception as e:
-            _log(f"[cnki-download] [{idx}/{total}] 开标签失败: {e}")
-            batch_errors.append({"url": url, "code": "CNKI_DOWNLOAD_FAILED", "error": str(e)})
-            retry_urls.append(url)
-            if orphan_handle:
-                try:
-                    driver.switch_to.window(orphan_handle)
-                    driver.close()
-                except Exception:
-                    pass
-            try:
-                driver.switch_to.window(main_window)
-            except Exception:
-                pass
-
-    if tab_handles:
-        time.sleep(REQUEST_INTERVAL)
-
-    for ti, (url, handle, idx) in enumerate(tab_handles):
-        try:
-            driver.switch_to.window(handle)
+            _navigate_within_cnki(driver, url)
             driver = _handle_captcha(driver)
+            if paper_hints and url in paper_hints:
+                _heal_expired_download_url(driver, url, paper_hints.get(url))
 
             title = _get_title(driver)
             _log(f"[cnki-download] [{idx}/{total}] 标题: {title or '(未获取)'}")
@@ -363,35 +478,44 @@ def _trigger_batch_window(
             if _is_already_downloaded(title, save_dir):
                 _log(f"[cnki-download] [{idx}/{total}] 已存在，跳过")
                 batch_meta.append({"url": url, "title": title, "skipped": True})
-                driver.close()
-                driver.switch_to.window(main_window)
                 continue
 
+            pre_click = set(driver.window_handles or [])
             if not _click_download_btn(driver, file_format):
                 err = f"未找到{file_format}下载按钮"
                 _log(f"[cnki-download] [{idx}/{total}] {err}")
                 batch_errors.append({"url": url, "title": title,
                                      "code": "DOWNLOAD_BTN_NOT_FOUND", "error": err})
                 retry_urls.append(url)
-                driver.close()
-                driver.switch_to.window(main_window)
                 continue
+
+            auth_err = _check_post_download_auth_wall(driver, pre_click, main_window)
+            if auth_err:
+                _log(f"[cnki-download] [{idx}/{total}] {auth_err}")
+                driver._cnki_download_auth_blocked = auth_err
+                batch_errors.append({
+                    "url": url,
+                    "title": title,
+                    "code": "CNKI_AUTH_REQUIRED",
+                    "error": auth_err,
+                })
+                _cleanup_orphan_tabs(driver, handles_before, main_window)
+                _hide_browser(driver)
+                break
 
             batch_meta.append({"url": url, "title": title})
             _log(f"[cnki-download] [{idx}/{total}] 下载已触发")
-
-            driver.close()
-            driver.switch_to.window(main_window)
+            time.sleep(random.uniform(0.9, 1.6))
 
         except Exception as e:
             _log(f"[cnki-download] [{idx}/{total}] 失败: {e}")
             batch_errors.append({"url": url, "code": "CNKI_DOWNLOAD_FAILED", "error": str(e)})
             retry_urls.append(url)
-            remaining = tab_handles[ti + 1:]
-            for rem_url, _, rem_idx in remaining:
-                _log(f"[cnki-download] [{rem_idx}/{total}] 因批次异常推迟至重试")
+            for j, rem_url in enumerate(urls_window[i + 1:], start=idx + 1):
+                _log(f"[cnki-download] [{j}/{total}] 因批次异常推迟至重试")
                 retry_urls.append(rem_url)
             _cleanup_orphan_tabs(driver, handles_before, main_window)
+            _hide_browser(driver)
             break
 
     triggered = [m for m in batch_meta if "skipped" not in m]
@@ -470,6 +594,7 @@ def batch_download_cnki(
     file_format: str = "pdf",
     separate_formats: bool = True,
     _driver=None,
+    paper_hints: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     批量下载知网论文 — 均匀分批 + 并行加载 + 反爬冷却 + 断点续传 + 失败重试。
@@ -531,9 +656,10 @@ def batch_download_cnki(
             else:
                 return {"status": "error", "code": "CNKI_UNREACHABLE", "message": msg}
 
+    window_size = _get_batch_window_size()
     total = len(urls)
     _log(f"[cnki-download] 开始批量下载: {total} 篇论文"
-         f"（每批 {BATCH_WINDOW_SIZE} 篇，批间冷却 {COOLDOWN_MIN}-{COOLDOWN_MAX}s）")
+         f"（每批 {window_size} 篇，批间冷却 {COOLDOWN_MIN}-{COOLDOWN_MAX}s）")
 
     all_ok: List[Dict[str, Any]] = []
     all_errors: List[Dict[str, Any]] = []
@@ -544,20 +670,13 @@ def batch_download_cnki(
             browser = _detect_browser()
             driver = _create_driver(browser=browser)
 
-            driver.get("https://kns.cnki.net/")
-            time.sleep(1)
-            _load_cookies(driver)
-
+            _prepare_cnki_session(driver)
             driver = _handle_captcha(driver)
             _save_cookies(driver)
 
-        driver.execute_cdp_cmd("Browser.setDownloadBehavior", {
-            "behavior": "allow",
-            "downloadPath": abs_save_dir,
-            "eventsEnabled": True,
-        })
+        _enable_download_behavior(driver, abs_save_dir)
 
-        batches = _split_evenly(urls, BATCH_WINDOW_SIZE)
+        batches = _split_evenly(urls, window_size)
 
         offset = 0
         for batch_idx, batch_urls in enumerate(batches):
@@ -570,11 +689,20 @@ def batch_download_cnki(
                 driver, batch_urls, save_dir, file_format,
                 global_idx_offset=offset,
                 total=total,
+                paper_hints=paper_hints,
             )
             offset += len(batch_urls)
             all_ok.extend(ok)
             all_errors.extend(errs)
             all_retry.extend(retries)
+
+            if getattr(driver, "_cnki_download_auth_blocked", None):
+                auth_msg = str(driver._cnki_download_auth_blocked)
+                for rem_b in batches[batch_idx + 1:]:
+                    for rem_u in rem_b:
+                        all_errors.append({"url": rem_u, "code": "CNKI_AUTH_REQUIRED", "error": auth_msg})
+                all_retry.clear()
+                break
 
             # 保存断点进度
             for r in ok:
@@ -600,7 +728,7 @@ def batch_download_cnki(
             _log(f"[cnki-download] 重试前冷却 {cooldown:.1f}s...")
             time.sleep(cooldown)
 
-            retry_batches = _split_evenly(unique_retry, BATCH_WINDOW_SIZE)
+            retry_batches = _split_evenly(unique_retry, window_size)
 
             for rb_idx, rb_urls in enumerate(retry_batches):
                 _log(f"[cnki-download] 重试批次 {rb_idx + 1}/{len(retry_batches)}")
@@ -608,6 +736,7 @@ def batch_download_cnki(
                     driver, rb_urls, save_dir, file_format,
                     global_idx_offset=0,
                     total=len(unique_retry),
+                    paper_hints=paper_hints,
                 )
                 for r in ok:
                     if not any(existing["url"] == r["url"] for existing in all_ok):
@@ -657,11 +786,7 @@ def batch_download_cnki(
                 "message": str(e)}
     finally:
         if driver is not None and owns_driver:
-            try:
-                _save_cookies(driver)
-                driver.quit()
-            except Exception:
-                pass
+            _release_driver(driver)
 
 
 def _wait_for_download(
@@ -749,6 +874,14 @@ def _parse_bibtex_export(content: str) -> list[dict]:
         doi_m = re.search(r'doi\s*=\s*\{(.+?)\}', entry)
         if doi_m:
             paper["doi"] = doi_m.group(1).strip()
+        abs_m = re.search(r'abstract\s*=\s*\{(.+?)\}', entry, re.DOTALL)
+        if abs_m:
+            paper["abstract"] = re.sub(r'\s+', ' ', abs_m.group(1)).strip()
+        kw_m = re.search(r'keywords\s*=\s*\{(.+?)\}', entry)
+        if kw_m:
+            kws = [k.strip() for k in re.split(r'[;；,，]+', kw_m.group(1)) if k.strip()]
+            if kws:
+                paper["keywords"] = kws
         if paper.get("title"):
             results.append(paper)
     return results
@@ -778,6 +911,17 @@ def _parse_noteexpress_export(content: str) -> list[dict]:
                 paper["pages"] = line.split(" ", 1)[-1].strip()
             elif line.startswith("{DOI}") or line.startswith("DO "):
                 paper["doi"] = line.split(" ", 1)[-1].strip()
+            elif line.startswith("{Abstract}") or line.startswith("AB "):
+                paper["abstract"] = line.split(" ", 1)[-1].strip()
+            elif line.startswith("{Keywords}") or line.startswith("K1 ") or line.startswith("KW "):
+                raw_kw = line.split(" ", 1)[-1].strip()
+                kws = [k.strip() for k in re.split(r'[;；,，]+', raw_kw) if k.strip()]
+                if kws:
+                    paper["keywords"] = list(dict.fromkeys((paper.get("keywords") or []) + kws))
+            elif line.startswith("{Author Address}") or line.startswith("AD "):
+                addr = line.split(" ", 1)[-1].strip()
+                if addr:
+                    paper["institutions"] = [s.strip() for s in re.split(r'[;；]+', addr) if s.strip()]
         if paper.get("title"):
             results.append(paper)
     return results
@@ -785,42 +929,76 @@ def _parse_noteexpress_export(content: str) -> list[dict]:
 
 def _parse_refworks_export(content: str) -> list[dict]:
     results = []
-    blocks = re.split(r'\nER\s*\n', content)
+    blocks = re.split(r'\nER\s*(?:\n|$)|(?=\nRT\s)', content)
+    tag_re = re.compile(r'^[A-Z][A-Z0-9]\s')
     for block in blocks:
-        paper = {"source": "CNKI-export"}
-        for line in block.strip().split("\n"):
-            line = line.strip()
+        paper: Dict[str, Any] = {"source": "CNKI-export"}
+        sp_val = ""
+        ep_val = ""
+        op_val = ""
+        last_tag = ""
+        for raw_line in block.strip().split("\n"):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if not tag_re.match(line):
+                if last_tag == "AB" and paper.get("abstract"):
+                    paper["abstract"] = f"{paper['abstract']} {line}".strip()
+                continue
+            last_tag = line[:2]
+            val = line[3:].strip()
             if line.startswith("T1 "):
-                paper["title"] = line[3:].strip()
+                paper["title"] = val
             elif line.startswith("A1 "):
                 existing = paper.get("authors", "")
-                author = line[3:].strip()
-                paper["authors"] = f"{existing}; {author}" if existing else author
+                if val:
+                    paper["authors"] = f"{existing}; {val}" if existing else val
             elif line.startswith("YR "):
-                y = re.search(r'\d{4}', line)
+                y = re.search(r'\d{4}', val)
                 if y:
                     paper["year"] = int(y.group())
-            elif line.startswith("JF "):
-                paper["journal"] = line[3:].strip()
+            elif line.startswith("JF ") or line.startswith("JO "):
+                paper["journal"] = val
             elif line.startswith("VO "):
-                paper["volume"] = line[3:].strip()
+                paper["volume"] = val
             elif line.startswith("IS "):
-                paper["issue"] = line[3:].strip()
+                paper["issue"] = val
             elif line.startswith("SP "):
-                sp = line[3:].strip()
-                if paper.get("pages"):
-                    paper["pages"] = f"{sp}-{paper['pages']}"
-                else:
-                    paper["pages"] = sp
+                sp_val = val
+            elif line.startswith("EP "):
+                ep_val = val
             elif line.startswith("OP "):
-                ep = line[3:].strip()
-                sp = paper.get("pages", "")
-                if sp and "-" not in sp:
-                    paper["pages"] = f"{sp}-{ep}"
-                else:
-                    paper["pages"] = ep
+                op_val = val
             elif line.startswith("DO "):
-                paper["doi"] = line[3:].strip()
+                paper["doi"] = val
+            elif line.startswith("AB "):
+                paper["abstract"] = val
+            elif line.startswith("K1 ") or line.startswith("KW "):
+                kws = [k.strip() for k in re.split(r'[;；,，]+', val) if k.strip()]
+                if kws:
+                    paper["keywords"] = list(dict.fromkeys((paper.get("keywords") or []) + kws))
+            elif line.startswith("AD "):
+                addrs = [s.strip() for s in re.split(r'[;；]+', val) if s.strip()]
+                if addrs:
+                    paper["institutions"] = addrs
+
+        # 精确合成起止页码（避免 CNKI 同时输出 `SP 65` 与 `OP 65-76` 时拼成 `65-65-76`）
+        if re.search(r'\d+\s*[-–—]\s*\d+', op_val):
+            paper["pages"] = re.sub(r'[–—]', '-', op_val)
+        elif re.search(r'\d+\s*[-–—]\s*\d+', sp_val):
+            paper["pages"] = re.sub(r'[–—]', '-', sp_val)
+        elif sp_val and ep_val:
+            paper["pages"] = sp_val if sp_val == ep_val else f"{sp_val}-{ep_val}"
+        elif sp_val and op_val:
+            if sp_val.isdigit() and op_val.isdigit() and int(op_val) >= int(sp_val):
+                paper["pages"] = sp_val if sp_val == op_val else f"{sp_val}-{op_val}"
+            else:
+                paper["pages"] = sp_val
+        elif sp_val:
+            paper["pages"] = sp_val
+        elif op_val:
+            paper["pages"] = op_val
+
         if paper.get("title"):
             results.append(paper)
     return results
